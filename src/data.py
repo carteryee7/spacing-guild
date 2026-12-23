@@ -2,13 +2,13 @@ import pandas as pd
 
 df = pd.read_csv("data/train_data.csv")
 df = df.sort_values(["event_id", "time_to_tca"], ascending=[True, False]) # already sorted pretty sure
+
 final = df.groupby("event_id").tail(1)[["event_id", "risk", "time_to_tca"]]
 inputs = df[df["time_to_tca"] >= 2]
 latest = inputs.groupby("event_id").tail(1)
 data = latest.merge(final, on="event_id", suffixes=("", "_final"))
 data["baseline_pred"] = data["risk"]
 
-data.drop(["risk_final", ])
 
 
 import lightgbm as lgb
@@ -34,7 +34,15 @@ def score(y_true, y_pred, threshold=-6.0):
     y_pred = np.asarray(y_pred)
 
     hr = y_true >= threshold
-    
+
     mse_hr = np.mean((y_true[hr] - y_pred[hr]) ** 2)
     f2 = fbeta_score(y_true >= threshold, y_pred >= threshold, beta=2)
-    return mse_hr / f2, mse_hr, f2
+    return float(mse_hr / f2), float(mse_hr), f2
+
+
+baseline = data["baseline_pred"]
+model_score = score(y, oof)
+baseline_score = score(y, baseline)
+
+print(model_score)
+print(f"\n{baseline_score}")
