@@ -81,6 +81,7 @@ def add_features(path="data/train_data.csv", n_cdms=3, slope_cols=SLOPE_COLS):
     feats["event_span"] = grouped["time_to_tca"].first() - grouped["time_to_tca"].last()
 
     data = load_data(path)
+    data.loc[data['risk_final'] < -7.0, 'risk_final'] = -7.0
     return data.merge(feats.reset_index(), on="event_id", how="left")
 
 
@@ -91,11 +92,11 @@ def train_oof_gbm(data):
     y = data["risk_final"] # labeled answers (target)
     oof = pd.Series(index=data.index, dtype=float) # out-of-fold predictions
 
-    row_weights = np.where(y >= -6.0, 1000.0, 1.0)
+    row_weights = np.where(y >= -6.0, 10000.0, 1.0)
 
     for tr, va in GroupKFold(5).split(X, y, groups=data["event_id"]):
         model = lgb.LGBMRegressor(
-            n_estimators=500,
+            n_estimators=100,
             learning_rate=0.05)
         model.fit(X.iloc[tr], y.iloc[tr], sample_weight=row_weights[tr])
         oof.iloc[va] = model.predict(X.iloc[va])
