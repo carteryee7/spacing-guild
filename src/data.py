@@ -4,7 +4,7 @@ import lightgbm as lgb
 from sklearn.model_selection import GroupKFold
 
 import numpy as np
-from sklearn.metrics import fbeta_score
+from sklearn.metrics import fbeta_score, confusion_matrix
 
 import matplotlib.pyplot as plt
 
@@ -91,12 +91,13 @@ def train_oof_gbm(data):
     y = data["risk_final"] # labeled answers (target)
     oof = pd.Series(index=data.index, dtype=float) # out-of-fold predictions
 
+    row_weights = np.where(y >= -6.0, 1000.0, 1.0)
+
     for tr, va in GroupKFold(5).split(X, y, groups=data["event_id"]):
         model = lgb.LGBMRegressor(
             n_estimators=500,
-            learning_rate=0.05,
-            class_weight='balanced')
-        model.fit(X.iloc[tr], y.iloc[tr])
+            learning_rate=0.05)
+        model.fit(X.iloc[tr], y.iloc[tr], sample_weight=row_weights[tr])
         oof.iloc[va] = model.predict(X.iloc[va])
 
     """
@@ -145,7 +146,7 @@ def score_hr(y_true, y_pred, threshold=-6.0):
     f2 = fbeta_score(y_true >= threshold, y_pred >= threshold, beta=2)
 
     if f2 == 0:
-        f2 = 1
+        return np.inf, float(mse_hr), f2
 
     return float(mse_hr / f2), float(mse_hr), f2
 
@@ -193,20 +194,26 @@ if __name__ == "__main__":
     m_score_lr = score_lr(risk_final, oof)
     base_score_lr = score_lr(risk_final, baseline)
 
-    print("OG Classifier")
     print(f"\nGBM Score: {model_score}")
     print(f"\nPersistent Baseline Score: {baseline_score}")
 
+    """
     y_binned, preds = train_classifier(data)
     bin_mod_hr = score_hr(y_binned, preds)
     bin_mod_lr = score_lr(y_binned, preds)
     print(f"\nGBM Score: {bin_mod_hr}")
     print(f"\nGBM Score: {bin_mod_lr}")
+    """
 
+    """
     print("Baseline")
     print(f"\nGBM Score: {m_score_lr}")
     print(f"\nPersistent Baseline Score: {base_score_lr}")
+    """
 
     print(pred_stats(risk_final, oof))
     print(pred_stats(risk_final, baseline))
-    print(pred_stats(risk_final, preds))
+    #print(pred_stats(risk_final, preds))
+
+    print(confusion_matrix(data["risk_final"] >= -6, data["baseline_pred"] >= -6))
+    print(confusion_matrix(data["risk_final"] >= -6, oof >= -6))
