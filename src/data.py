@@ -20,6 +20,11 @@ def load_data(path="data/train_data.csv"):
     data = latest.merge(final, on="event_id", suffixes=("", "_final"))
     data["baseline_pred"] = data["risk"]
 
+    # An event with no CDM after the 2-day cutoff has final == latest, so risk_final
+    # is literally the input row's risk and the label leaks. Flag it here; it is
+    # dropped from X below and must never be used as a feature.
+    data["leaked"] = data["time_to_tca_final"] >= 2.0
+
     return data
 
 
@@ -50,7 +55,7 @@ def _slopes(recent, cols):
     return pd.DataFrame(out).fillna(0.0)
 
 
-def add_features(path="data/train_data.csv", n_cdms=3, slope_cols=SLOPE_COLS):
+def add_features(path="data/train_data.csv", test=False, n_cdms=3, slope_cols=SLOPE_COLS):
     """load_data() plus per-event history features.
 
     Everything here is built from CDMs with time_to_tca >= 2 -- the same cutoff
@@ -81,23 +86,61 @@ def add_features(path="data/train_data.csv", n_cdms=3, slope_cols=SLOPE_COLS):
     feats["event_span"] = grouped["time_to_tca"].first() - grouped["time_to_tca"].last()
 
     data = load_data(path)
-    data.loc[data['risk_final'] < -7.0, 'risk_final'] = -7.0
+    if not test:
+        data.loc[data['risk_final'] < -7.0, 'risk_final'] = -7.0
+
     return data.merge(feats.reset_index(), on="event_id", how="left")
 
 
+HR_WEIGHT = 10000.0          # how much more a high-risk row counts in the loss
+FEATURE_DROP = ["event_id", "risk_final", "time_to_tca_final", "baseline_pred", "leaked"]
+
+
+def _make_model():
+    """One place for the model config, so CV and the held-out fit always match."""
+    return lgb.LGBMRegressor(n_estimators=100, learning_rate=0.05, verbose=-1)
+
+
+def _matrix(data):
+    return data.drop(columns=FEATURE_DROP).astype({"c_object_type": "category"})
+
+
+def split_events(data, test_size=0.2, seed=0):
+    """Split by event_id into (train, test).
+
+    The test half is drawn only from CLEAN events -- ones that have a CDM past the
+    2-day cutoff, so risk_final is a real future value. Leaked events all stay in
+    train: they are still valid (x, y) pairs to learn from, they just cannot be
+    scored. Returns two frames with fresh RangeIndexes.
+    """
+    rng = np.random.default_rng(seed)
+    clean_ids = data.loc[~data["leaked"], "event_id"].to_numpy()
+    n_test = int(round(len(clean_ids) * test_size))
+    test_ids = rng.choice(clean_ids, size=n_test, replace=False)
+
+    is_test = data["event_id"].isin(test_ids).to_numpy()
+    return (data[~is_test].reset_index(drop=True),
+            data[is_test].reset_index(drop=True))
+
+
+def fit_model(data, hr_weight=HR_WEIGHT):
+    """Fit a single model on everything in `data` (used for the held-out test)."""
+    y = data["risk_final"]
+    model = _make_model()
+    model.fit(_matrix(data), y, sample_weight=np.where(y >= -6.0, hr_weight, 1.0))
+    return model
+
+
 def train_oof_gbm(data):
-    drop = ["event_id", "risk_final", "time_to_tca_final", "baseline_pred"] # unwanted columns irrelevant to training
-    X = data.drop(columns=drop).astype({"c_object_type": "category"})
+    X = _matrix(data)
 
     y = data["risk_final"] # labeled answers (target)
     oof = pd.Series(index=data.index, dtype=float) # out-of-fold predictions
 
-    row_weights = np.where(y >= -6.0, 10000.0, 1.0)
+    row_weights = np.where(y >= -6.0, HR_WEIGHT, 1.0)
 
     for tr, va in GroupKFold(5).split(X, y, groups=data["event_id"]):
-        model = lgb.LGBMRegressor(
-            n_estimators=100,
-            learning_rate=0.05)
+        model = _make_model()
         model.fit(X.iloc[tr], y.iloc[tr], sample_weight=row_weights[tr])
         oof.iloc[va] = model.predict(X.iloc[va])
 
@@ -113,7 +156,7 @@ def train_oof_gbm(data):
 
 def train_classifier(data):
 
-    drop = ["event_id", "risk_final", "time_to_tca_final", "baseline_pred"] # unwanted columns irrelevant to training
+    drop = ["event_id", "risk_final", "time_to_tca_final", "baseline_pred", "leaked"] # unwanted columns irrelevant to training
     X = data.drop(columns=drop).astype({"c_object_type": "category"})
 
     y = data["risk_final"] # labeled answers (target)
@@ -182,16 +225,19 @@ def pred_stats(y_true, y_pred, threshold=-6.0):
     return f"Low Risk Correct: {lr_right} ({len(y_true[(y_true < threshold)])})\nHigh Risk Correct: {hr_right} ({len(y_true[(y_true >= threshold)])})"
 
 
-def test_model(model):
-    data = add_features(path="data/test_data.csv")
-    labels = data["risk_final"]
+def test_model(model, data, name="held-out test"):
+    """Score a fitted model on a frame it never saw.
 
-    drop = ["event_id", "risk_final", "time_to_tca_final", "baseline_pred"] # unwanted columns irrelevant to training
-    input = data.drop(columns=drop).astype({"c_object_type": "category"})
-    
-    #oof = pd.Series(index=data.index, dtype=float) # out-of-fold predictions
-    preds = model.predict(input)
-    print(score_hr(labels, preds))
+    NOTE: do not pass data/test_data.csv here. That file stops at time_to_tca >= 2,
+    so load_data()'s risk_final is just the input row's risk -- the label is a
+    feature and every score comes out perfect. It has no ground truth.
+    """
+    labels = data["risk_final"]
+    preds = model.predict(_matrix(data))
+
+    print(f"\n--- {name} ({len(data)} events, {int((labels >= -6).sum())} high risk) ---")
+    print(f"score_hr : {score_hr(labels, preds)}")
+    print(f"baseline : {score_hr(labels, data['baseline_pred'])}")
     print(pred_stats(labels, preds))
     print(confusion_matrix(labels >= -6, preds >= -6))
 
@@ -199,38 +245,28 @@ def test_model(model):
 
 if __name__ == "__main__":
     data = add_features()
-    y, oof, model = train_oof_gbm(data)
+    train_df, test_df = split_events(data, test_size=0.2, seed=0)
 
-    baseline = data["baseline_pred"]
-    risk_final = data["risk_final"]
-    model_score = score_hr(risk_final, oof)
-    baseline_score = score_hr(risk_final, baseline)
+    n_leak = int(data["leaked"].sum())
+    print(f"events {len(data)} | leaked {n_leak} ({n_leak/len(data):.1%}) | "
+          f"train {len(train_df)} | held-out test {len(test_df)} (all clean)")
 
-    m_score_lr = score_lr(risk_final, oof)
-    base_score_lr = score_lr(risk_final, baseline)
+    # --- cross-validated estimate, scored on CLEAN events only ---------------
+    y, oof, _ = train_oof_gbm(train_df)
+    clean = ~train_df["leaked"].to_numpy()
+    base = train_df["baseline_pred"]
 
-    print(f"\nGBM Score: {model_score}")
-    print(f"\nPersistent Baseline Score: {baseline_score}")
+    print(f"\n--- 5-fold CV on train ---")
+    print(f"score_hr, all rows   : {score_hr(y, oof)}      <- inflated by leaked events")
+    print(f"score_hr, CLEAN only : {score_hr(y[clean], oof[clean])}")
+    print(f"baseline, CLEAN only : {score_hr(y[clean], base[clean])}")
+
+    # --- held-out test: a model that never saw these events -----------------
+    model = fit_model(train_df)
+    test_model(model, test_df)
 
     """
     y_binned, preds = train_classifier(data)
-    bin_mod_hr = score_hr(y_binned, preds)
-    bin_mod_lr = score_lr(y_binned, preds)
-    print(f"\nGBM Score: {bin_mod_hr}")
-    print(f"\nGBM Score: {bin_mod_lr}")
+    print(f"\nGBM Score: {score_hr(y_binned, preds)}")
+    print(f"\nGBM Score: {score_lr(y_binned, preds)}")
     """
-
-    """
-    print("Baseline")
-    print(f"\nGBM Score: {m_score_lr}")
-    print(f"\nPersistent Baseline Score: {base_score_lr}")
-    """
-
-    print(pred_stats(risk_final, oof))
-    print(pred_stats(risk_final, baseline))
-    #print(pred_stats(risk_final, preds))
-
-    print(confusion_matrix(data["risk_final"] >= -6, data["baseline_pred"] >= -6))
-    print(confusion_matrix(data["risk_final"] >= -6, oof >= -6))
-
-    test_model(model)
