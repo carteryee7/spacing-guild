@@ -108,7 +108,7 @@ def train_oof_gbm(data):
     print(dict(zip(values, counts)))
     """
 
-    return y, oof
+    return y, oof, model
 
 
 def train_classifier(data):
@@ -182,10 +182,24 @@ def pred_stats(y_true, y_pred, threshold=-6.0):
     return f"Low Risk Correct: {lr_right} ({len(y_true[(y_true < threshold)])})\nHigh Risk Correct: {hr_right} ({len(y_true[(y_true >= threshold)])})"
 
 
+def test_model(model):
+    data = add_features(path="data/test_data.csv")
+    labels = data["risk_final"]
+
+    drop = ["event_id", "risk_final", "time_to_tca_final", "baseline_pred"] # unwanted columns irrelevant to training
+    input = data.drop(columns=drop).astype({"c_object_type": "category"})
+    
+    #oof = pd.Series(index=data.index, dtype=float) # out-of-fold predictions
+    preds = model.predict(input)
+    print(score_hr(labels, preds))
+    print(pred_stats(labels, preds))
+    print(confusion_matrix(labels >= -6, preds >= -6))
+
+
 
 if __name__ == "__main__":
     data = add_features()
-    y, oof = train_oof_gbm(data)
+    y, oof, model = train_oof_gbm(data)
 
     baseline = data["baseline_pred"]
     risk_final = data["risk_final"]
@@ -218,3 +232,5 @@ if __name__ == "__main__":
 
     print(confusion_matrix(data["risk_final"] >= -6, data["baseline_pred"] >= -6))
     print(confusion_matrix(data["risk_final"] >= -6, oof >= -6))
+
+    test_model(model)
