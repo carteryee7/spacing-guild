@@ -17,12 +17,11 @@
 using namespace libsgp4;
 using namespace std;
 
-std::pair<double, double> get_altitude_intervals(Tle tle) {
+typedef std::pair<double, double> interval;
+
+interval get_altitude_intervals(const Tle& tle) {
     SGP4 model(tle);
     DateTime epoch = tle.Epoch();
-
-    std::cout << std::fixed << std::setprecision(3);
-    std::cout << tle.Name() << " (NORAD " << tle.NoradNumber() << "), epoch " << epoch << std::endl;
 
     double timestep = 1.0; // minutes
     double duration = 60 * 24; // 1 day in mins
@@ -42,7 +41,7 @@ std::pair<double, double> get_altitude_intervals(Tle tle) {
             r_max = std::max(r_max, r);
         }
         catch (const SatelliteException& e) {
-            std::cerr << "  +" << (i * 15) << " min  propagation failed: " << e.what() << std::endl;
+            std::cerr << "  +" << (i * timestep) << " min  propagation failed: " << e.what() << std::endl;
         }
     }
 
@@ -50,9 +49,27 @@ std::pair<double, double> get_altitude_intervals(Tle tle) {
     return {r_min - buffer, r_max + buffer};
 }
 
-void altitude_filter(std::vector<Tle> tles) {
-    std::pair<double, double> p1 = get_altitude_intervals(tles.front());
-    cout << p1.first << ", " << p1.second;
+std::vector<std::pair<Tle, Tle>> altitude_filter(const std::vector<Tle>& tles) {
+    vector<pair<interval, size_t>> intervals;
+    vector<pair<Tle, Tle>> candidate_pairs;
+
+    intervals.reserve(tles.size());
+    for (size_t i = 0; i < tles.size(); ++i) {
+        intervals.emplace_back(get_altitude_intervals(tles[i]), i);
+    }
+
+    std::sort(intervals.begin(), intervals.end()); // sorts by r_min by default then r_max tiebreaker
+
+    for (size_t i = 0; i < intervals.size(); i++) {
+        for (size_t j = i + 1; j < intervals.size(); j++) {
+            if (intervals[j].first.first > intervals[i].first.second) break;
+
+            candidate_pairs.emplace_back(tles[intervals[i].second], tles[intervals[j].second]);
+        }
+    }
+
+
+    return candidate_pairs;
 }
 
 int main(int argc, char** argv) {
