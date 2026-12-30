@@ -6,6 +6,7 @@
 #include <cmath>
 #include <algorithm>
 #include <utility>
+#include <tuple>
 
 #include <libsgp4/CsvTleLoader.h>
 #include <libsgp4/DateTime.h>
@@ -18,6 +19,12 @@ using namespace libsgp4;
 using namespace std;
 
 typedef std::pair<double, double> interval;
+
+interval get_altitude_intervals(const Tle& tle);
+std::vector<std::pair<Tle, Tle>> altitude_filter(const std::vector<Tle>& tles);
+int hash_coords(int x, int y, int z, int size);
+std::vector<std::pair<Tle, Tle>> spatial_hashing(const std::vector<Tle>& tles, int spacing=500);
+vector<tuple<int, int, int>> check_neighbors_3d(const Tle& tle, int t, double timestep, int spacing=500);
 
 interval get_altitude_intervals(const Tle& tle) {
     SGP4 model(tle);
@@ -72,6 +79,125 @@ std::vector<std::pair<Tle, Tle>> altitude_filter(const std::vector<Tle>& tles) {
     return candidate_pairs;
 }
 
+std::vector<std::pair<Tle, Tle>> spatial_hashing(const std::vector<Tle>& tles, int spacing) {
+    double timestep = 1.0; // minutes
+    double duration = 60 * 24; // 1 day in mins
+    int steps = duration / timestep;
+
+    int n = tles.size();
+    int m = 2 * n + 1;
+
+    vector<pair<Tle, Tle>> candidate_pairs;
+
+    for (int t = 0; t < steps; t++) {
+        
+        vector<int> entries(n);
+        vector<int> cell_start(m);
+
+        for (int i = 0; i < tles.size(); i++) {
+            const Tle& tle = tles[i];
+
+            SGP4 model(tle);
+            DateTime epoch = tle.Epoch();
+
+            try {
+                Eci eci = model.FindPosition(epoch.AddMinutes(t * timestep));
+                Vector p = eci.Position();
+
+                int x = floor(p.x / spacing); // spacing in km
+                int y = floor(p.y / spacing);
+                int z = floor(p.z / spacing);
+
+                cell_start[hash_coords(x, y, z, m)]++;
+            }
+            catch (const SatelliteException& e) {
+                std::cerr << "  +" << (i * timestep) << " min  propagation failed: " << e.what() << std::endl;
+            }
+        }
+
+        // inclusive prefix sum
+        for (int b = 1; b <= m; ++b) {
+            cell_start[b] += cell_start[b - 1];
+        }
+
+        for (int j = n - 1; j >= 0; --j) {
+            const Tle& tle = tles[j];
+            SGP4 model(tle);
+            DateTime epoch = tle.Epoch();
+            Eci eci = model.FindPosition(epoch.AddMinutes(t * timestep));
+            Vector p = eci.Position();
+
+            int xj = floor(p.x / spacing); // spacing in km
+            int yj = floor(p.y / spacing);
+            int zj = floor(p.z / spacing);
+            entries[--cell_start[hash_coords(xj, yj, zj, m)]] = j;
+        }
+
+        
+        for (int i = 0; i < n; i++) {
+            for (tuple pos : check_neighbors_3d(tles[i], t, timestep)) {
+                auto [cx, cy, cz] = pos;
+                int b = hash_coords(cx, cy, cz, m);
+
+                int start = cell_start[b];
+                int end   = cell_start[b + 1];
+
+                for (int idx = start; idx < end; idx++) {
+                    int neighbor_id = entries[idx];
+                    
+                    if (i < neighbor_id) {
+                        candidate_pairs.emplace_back(make_pair(tles[i], tles[neighbor_id]));
+                    }
+                    // Check distance ||pos[p] - pos[neighbor_id]||^2 <= R^2
+                }
+            }
+        }
+    }
+
+    return candidate_pairs;
+}
+
+int hash_coords(int x, int y, int z, int size) {
+    int h = (x * 92837111) ^ (y * 689287499) ^ (z * 283923481);
+    return abs(h) % size;
+}
+
+vector<tuple<int, int, int>> check_neighbors_3d(const Tle& tle, int t, double timestep, int spacing) {
+    SGP4 model(tle);
+    DateTime epoch = tle.Epoch();
+    Eci eci = model.FindPosition(epoch.AddMinutes(t * timestep));
+    Vector p = eci.Position();
+
+    int xj = floor(p.x / spacing); // spacing in km
+    int yj = floor(p.y / spacing);
+    int zj = floor(p.z / spacing);
+
+    vector<tuple<int, int, int>> neighbors;
+
+    for (int x = -1; x <= 1; x++) {
+        for (int y = -1; y <= 1; y++) {
+            for (int z = -1; z <= 1; z++) {
+                neighbors.emplace_back(make_tuple(xj + x, yj + y, zj + z));
+            }
+        }
+    }
+
+    return neighbors;
+}
+
+void altitude_shelling(const std::vector<Tle>& tles) {
+    vector<pair<interval, size_t>> intervals;
+
+    intervals.reserve(tles.size());
+    for (size_t i = 0; i < tles.size(); ++i) {
+        intervals.emplace_back(get_altitude_intervals(tles[i]), i);
+    }
+
+    for (size_t i = 0; i < intervals.size(); i++) {
+        // bucketing satellites by altitude
+    }
+}
+
 int main(int argc, char** argv) {
 
     std::filesystem::path csvPath = argc > 1
@@ -93,6 +219,7 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "Loaded " << tles.size() << " TLEs from " << csvPath << std::endl;
+
     /*
     const Tle& tle = tles.front();
     SGP4 model(tle);
@@ -118,9 +245,13 @@ int main(int argc, char** argv) {
     }
     */
 
-    altitude_filter(tles);
+    //vector<pair<Tle, Tle>> collisions = altitude_filter(tles);
+    //cout << collisions.size();
+
+    cout << spatial_hashing(tles).size();
 
     return 0;
+
 }
 
 /* take various interval timesteps for each satellite and use the altitude ranges to filter out combination pairs
