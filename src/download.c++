@@ -19,10 +19,18 @@
 #include <libsgp4/SatelliteException.h>
 #include <libsgp4/TleException.h>
 
+#include "hermite.c++"
+
 using namespace libsgp4;
 using namespace std;
 
 typedef std::pair<double, double> interval;
+
+struct Conjunction {
+    size_t a, b;
+    double tca;           // minutes after the propagation start epoch
+    double miss_distance; // km
+};
 
 
 
@@ -30,8 +38,8 @@ typedef std::pair<double, double> interval;
 interval get_altitude_intervals(const Tle& tle);
 std::vector<std::pair<Tle, Tle>> altitude_filter(const std::vector<Tle>& tles);
 uint32_t hash_coords(int x, int y, int z, uint32_t size);
-std::vector<std::pair<size_t, size_t>> spatial_hashing(const std::vector<Tle>& tles, int spacing=500, double timestep=0.5, double duration=60 * 24);
-
+std::vector<Conjunction> spatial_hashing(const std::vector<Tle>& tles, int spacing=500, double timestep=0.5, double duration=60 * 24, double max_miss=1.0);
+std::vector<Conjunction> altitude_shelling(const std::vector<Tle>& tles);
 
 
 
@@ -62,12 +70,13 @@ interval get_altitude_intervals(const Tle& tle) {
         }
     }
 
+    double earth_rad = 6378.135;
     double buffer = 50.0; // km
-    return {r_min - buffer, r_max + buffer};
+    return {r_min - earth_rad - buffer, r_max - earth_rad + buffer};
 }
 
 
-
+// no need with spatial hashing - claude tricked me  :(
 
 std::vector<std::pair<Tle, Tle>> altitude_filter(const std::vector<Tle>& tles) {
     vector<pair<interval, size_t>> intervals;
@@ -93,9 +102,41 @@ std::vector<std::pair<Tle, Tle>> altitude_filter(const std::vector<Tle>& tles) {
 }
 
 
+// the six state arrays for one timestep, as spatial_hashing already stores them
+struct StepState {
+    const vector<double> &x, &y, &z, &vx, &vy, &vz;
+    const vector<char>& alive;
+};
+
+// cubic hermite interpolation of each pair's relative motion across one timestep,
+// then the exact time of closest approach inside it (see hermite.c++)
+vector<Conjunction> hermite_tca(const vector<pair<int, int>>& pairs,
+                                const StepState& s0, const StepState& s1,
+                                double t0, double step_minutes, double max_miss) {
+    vector<Conjunction> out;
+    double dt = step_minutes * 60.0; // hermite works in seconds; velocities are km/s
+
+    for (const auto& pr : pairs) {
+        int i = pr.first, j = pr.second;
+        if (!s0.alive[i] || !s0.alive[j] || !s1.alive[i] || !s1.alive[j]) continue;
+
+        Vec3 dr0{s0.x[i] - s0.x[j],   s0.y[i] - s0.y[j],   s0.z[i] - s0.z[j]};
+        Vec3 dv0{s0.vx[i] - s0.vx[j], s0.vy[i] - s0.vy[j], s0.vz[i] - s0.vz[j]};
+        Vec3 dr1{s1.x[i] - s1.x[j],   s1.y[i] - s1.y[j],   s1.z[i] - s1.z[j]};
+        Vec3 dv1{s1.vx[i] - s1.vx[j], s1.vy[i] - s1.vy[j], s1.vz[i] - s1.vz[j]};
+
+        TcaResult r = find_tca(HermiteRelativeTraj(dr0, dv0, dr1, dv1, dt));
+        if (r.miss_distance > max_miss) continue;
+
+        out.push_back({(size_t)i, (size_t)j, t0 + r.tca_offset / 60.0, r.miss_distance});
+    }
+    return out;
+}
+
+
 // hash slinging slasher
 
-std::vector<std::pair<size_t, size_t>> spatial_hashing(const std::vector<Tle>& tles, int spacing, double timestep, double duration) {
+std::vector<Conjunction> spatial_hashing(const std::vector<Tle>& tles, int spacing, double timestep, double duration, double max_miss) {
     int steps = duration / timestep;
 
     int n = tles.size();
@@ -107,24 +148,34 @@ std::vector<std::pair<size_t, size_t>> spatial_hashing(const std::vector<Tle>& t
     for (const Tle& tle : tles) { models.emplace_back(tle); }
 
     vector<double> px(n), py(n), pz(n);
+    vector<double> vx(n), vy(n), vz(n);
+    vector<double> qx(n), qy(n), qz(n), qvx(n), qvy(n), qvz(n); // previous step
+    vector<char> prev_alive(n, 0);
+    vector<pair<int, int>> step_pairs;
     vector<int> cx(n), cy(n), cz(n);
     vector<char> alive(n);
     vector<int> entries(n);
     vector<int> cell_start(m + 1);
-    unordered_set<uint64_t> seen_pairs;
+    unordered_map<uint64_t, Conjunction> best; // closest approach seen per pair
 
     for (int t = 0; t < steps; t++) {
 
         std::fill(cell_start.begin(), cell_start.end(), 0);
+        step_pairs.clear();
 
         for (int i = 0; i < n; i++) {
             try {
                 Eci eci = models[i].FindPosition(start.AddMinutes(t * timestep));
                 Vector p = eci.Position();
+                Vector v = eci.Velocity();
 
                 px[i] = p.x;
                 py[i] = p.y;
                 pz[i] = p.z;
+
+                vx[i] = v.x;
+                vy[i] = v.y;
+                vz[i] = v.z;
 
                 cx[i] = (int)floor(p.x / spacing); // spacing in km
                 cy[i] = (int)floor(p.y / spacing);
@@ -181,22 +232,40 @@ std::vector<std::pair<size_t, size_t>> spatial_hashing(const std::vector<Tle>& t
                             double ddz = pz[i] - pz[neighbor_id];
                             if (ddx * ddx + ddy * ddy + ddz * ddz > R2) continue;
 
-                            seen_pairs.insert(((uint64_t)i << 32) | (uint32_t)neighbor_id);
+                            step_pairs.emplace_back(i, neighbor_id);
                         }
                     }
                 }
             }
         }
+
+        // hermite function
+        if (t > 0 && !step_pairs.empty()) {
+            StepState s0{qx, qy, qz, qvx, qvy, qvz, prev_alive};
+            StepState s1{px, py, pz, vx, vy, vz, alive};
+
+            for (const Conjunction& c : hermite_tca(step_pairs, s0, s1, (t - 1) * timestep, timestep, max_miss)) {
+                uint64_t key = ((uint64_t)c.a << 32) | (uint32_t)c.b;
+                auto it = best.find(key);
+                if (it == best.end() || c.miss_distance < it->second.miss_distance) best[key] = c;
+            }
+        }
+
+        px.swap(qx); py.swap(qy); pz.swap(qz);
+        vx.swap(qvx); vy.swap(qvy); vz.swap(qvz);
+        alive.swap(prev_alive);
     }
 
-    vector<pair<size_t, size_t>> candidate_pairs;
-    candidate_pairs.reserve(seen_pairs.size());
-    for (uint64_t k : seen_pairs) {
-        candidate_pairs.emplace_back((size_t)(k >> 32), (size_t)(uint32_t)k);
-    }
+    vector<Conjunction> conjunctions;
+    conjunctions.reserve(best.size());
+    for (const auto& kv : best) conjunctions.push_back(kv.second);
 
-    return candidate_pairs;
+    std::sort(conjunctions.begin(), conjunctions.end(),
+            [](const Conjunction& x, const Conjunction& y) { return x.miss_distance < y.miss_distance; });
+
+    return conjunctions;
 }
+
 
 
 
@@ -210,7 +279,7 @@ uint32_t hash_coords(int x, int y, int z, uint32_t size) {
 
 
 
-std::vector<std::pair<size_t, size_t>> altitude_shelling(const std::vector<Tle>& tles) {
+std::vector<Conjunction> altitude_shelling(const std::vector<Tle>& tles) {
     vector<pair<interval, size_t>> intervals;
 
     intervals.reserve(tles.size());
@@ -219,10 +288,10 @@ std::vector<std::pair<size_t, size_t>> altitude_shelling(const std::vector<Tle>&
     }
 
     vector<tuple<double, double, double, double>> ranges = {{0, 2000, .5, 250}, {2000, 35000, 2, 500}, {35000, 100000, 5, 1000}};
-    std::map<tuple<double, double, double, double>, vector<Tle>> buckets;
+    std::map<tuple<double, double, double, double>, vector<size_t>> buckets;
 
     // leo  0 - 2000 km
-    // meo 2000 - 35000 km
+    // meo  2000 - 35000 km
     // geo  35000 - 100000 km
 
     for (size_t i = 0; i < intervals.size(); i++) {
@@ -231,19 +300,35 @@ std::vector<std::pair<size_t, size_t>> altitude_shelling(const std::vector<Tle>&
             auto [start, end] = intervals[i].first;
             
             if (max(start, r_start) <= min(end, r_end)) {
-                buckets[range].push_back(tles[intervals[i].second]);
+                buckets[range].push_back(intervals[i].second);
             }
         }
     }
 
-    vector<pair<size_t, size_t>> pairs;
+    vector<Conjunction> found;
 
     for (auto range : ranges) {
-        auto r_pairs = spatial_hashing(buckets[range], 10);
-        pairs.insert(pairs.end(), r_pairs.begin(), r_pairs.end());
+        const vector<size_t>& ids = buckets[range];
+        if (ids.empty()) continue;
+
+        auto [r_start, r_end, timestep, spacing] = range;
+
+        vector<Tle> subset;
+        subset.reserve(ids.size());
+        for (size_t id : ids) subset.push_back(tles[id]);
+
+        // indices come back relative to subset, so map them back onto tles
+        for (Conjunction& c : spatial_hashing(subset, (int)spacing, timestep)) {
+            c.a = ids[c.a];
+            c.b = ids[c.b];
+            found.push_back(c);
+        }
     }
 
-    return pairs;
+    std::sort(found.begin(), found.end(),
+            [](const Conjunction& x, const Conjunction& y) { return x.miss_distance < y.miss_distance; });
+
+    return found;
 }
 
 
